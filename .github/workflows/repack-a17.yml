@@ -1,0 +1,288 @@
+# ============================================================
+# cepheus / PixelOS 17 (A17) / Linux 4.14.357-openela
+# 云端安全打包 + 防双层 gzip 回环体检
+#   - 严格独立：不触碰 A15 的 repack.yml / stock-boot-base
+#   - 底包来自独立 Release a17-stock-boot-base (A17 原版)
+#   - 成品发布到独立 Release a17-sukisu-v1
+# ============================================================
+name: cepheus-a17-repack
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_run_id:
+        description: 'A17 内核编译 run_id'
+        required: false
+        default: '45991959192'
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  STOCK_TAG: 'a17-stock-boot-base'
+  OUT_TAG: 'a17-sukisu-v1'
+  STOCK_SHA256: '888290776e3753c48ed64a707af0a3b7c5fb902140174715933ceed290919763'
+  STOCK_SIZE: '134217728'
+  EXPECT_VER: '4.14.357-openela-Dev-g36f369fdb773'
+  IMG: 'boot_a17_sukisu_v1.img'
+  MAX_SIZE: '134217728'
+
+jobs:
+  repack:
+    name: repack-a17-safe
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: '1. 环境准备'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends curl unzip xz-utils cpio lz4 file
+          echo "workdir=$(pwd)"
+          df -h /
+
+      - name: '2. 下载并硬校验 A17 原版底包'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work && cd work
+          URL="https://github.com/${{ github.repository }}/releases/download/${STOCK_TAG}/boot.img"
+          echo "下载: $URL"
+          curl -sSL --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 5 \
+            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            -o stock-boot.img "$URL"
+          SZ=$(stat -c%s stock-boot.img)
+          SHA=$(sha256sum stock-boot.img | cut -d' ' -f1)
+          echo "size = $SZ (期望 ${STOCK_SIZE})"
+          echo "sha256 = $SHA"
+          echo "期望   = ${STOCK_SHA256}"
+          [ "$SZ" = "${STOCK_SIZE}" ] || { echo "::error::底包大小不符"; exit 1; }
+          [ "$SHA" = "${STOCK_SHA256}" ] || { echo "::error::底包 SHA256 不符"; exit 1; }
+          echo "OK 底包 64 位 SHA256 与字节数完全匹配"
+          echo "--- 头部 64 字节 ---"
+          od -A x -t x1z -N 64 stock-boot.img
+
+      - name: '3. 获取 magiskboot'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd work
+          ok=0
+          for V in v27.0 v26.4; do
+            echo "尝试 Magisk $V"
+            if curl -sSL --connect-timeout 15 --max-time 300 -o magisk.apk \
+                 "https://github.com/topjohnwu/Magisk/releases/download/$V/Magisk-$V.apk"; then
+              if unzip -o -j -q magisk.apk 'lib/x86_64/libmagiskboot.so' -d mb 2>/dev/null; then
+                if [ -f mb/libmagiskboot.so ]; then ok=1; break; fi
+              fi
+            fi
+          done
+          [ "$ok" = "1" ] || { echo "::error::magiskboot 获取失败"; exit 1; }
+          mv mb/libmagiskboot.so ./magiskboot
+          chmod +x ./magiskboot
+          ./magiskboot 2>&1 | head -5 || true
+          echo "magiskboot 就绪: $(stat -c%s magiskboot) bytes"
+
+      - name: '4. 解包原版底包并留证 (dtb / ramdisk.cpio)'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd work
+          mkdir -p orig && cd orig
+          ../magiskboot unpack ../stock-boot.img 2>&1 | tee ../orig.info
+          echo "===== 原版 unpack 信息 ====="
+          cat ../orig.info
+          echo "===== 原版文件清单 ====="
+          ls -l
+          echo "===== 原版 dtb / ramdisk.cpio SHA256 ====="
+          sha256sum dtb ramdisk.cpio | tee ../orig.hashes
+          echo "===== 原版 kernel 头部 (应为已解压裸 Image) ====="
+          od -A x -t x1 -N 8 kernel
+          echo "===== ramdisk.cpio 内容清单 (查 kernelsu 残留) ====="
+          ../magiskboot cpio ramdisk.cpio "ls" > ../orig.cpio.ls 2>&1 || true
+          wc -l ../orig.cpio.ls
+          echo "--- 匹配 kernelsu / ksu 的条目 ---"
+          grep -iE 'kernelsu|ksu' ../orig.cpio.ls || echo "(无 kernelsu/ksu 残留模块)"
+          echo "--- 尾部 20 行 ---"
+          tail -20 ../orig.cpio.ls
+
+      - name: '5. 下载内核产物 (run ${{ inputs.kernel_run_id }})'
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.kernel_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          path: artifacts
+
+      - name: '6. 校验新内核并防双层 gzip 重打包'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd work
+          echo "===== 产物树 ====="
+          find ../artifacts -type f | head -20
+          IMAGE=$(find ../artifacts -name Image -type f | head -1)
+          [ -n "$IMAGE" ] || { echo "::error::找不到未压缩 Image"; exit 1; }
+          echo "Image = $IMAGE ($(stat -c%s "$IMAGE") bytes)"
+          echo "--- Image @0x38 (须为 ARM\\x64) ---"
+          od -A x -t x1 -j 56 -N 4 "$IMAGE"
+          MAGIC=$(od -A n -t x1 -j 56 -N 4 "$IMAGE" | tr -d ' \n')
+          [ "$MAGIC" = "41524d64" ] || { echo "::error::Image 头部魔术不是 ARM\\x64"; exit 1; }
+          echo "OK Image 是未压缩 ARM64 裸镜像"
+          echo "--- 版本串 ---"
+          strings -a "$IMAGE" | grep -m1 'Linux version 4.14.357'
+
+          mkdir -p build && cd build
+          # 关键防双层 gzip：放入【未压缩】Image 作为 kernel。
+          # magiskboot 会按原 boot 的 KERNEL_FMT=gzip 压缩一次，得到单层 gzip。
+          cp "$IMAGE" kernel
+          echo "--- build/kernel @0x38 ---"
+          od -A x -t x1 -j 56 -N 4 kernel
+          KNM=$(od -A n -t x1 -j 56 -N 4 kernel | tr -d ' \n')
+          [ "$KNM" = "41524d64" ] || { echo "::error::kernel 不是裸 Image"; exit 1; }
+          # 不放 ramdisk.cpio / dtb，让 magiskboot 原样保留原版数据
+          ls -l
+          echo "=== repack (仅替换 kernel) ==="
+          if ../magiskboot repack ../stock-boot.img "../$IMG"; then
+            echo "OK repack 完成(纯内核替换模式)"
+          else
+            echo "::warning::纯内核模式失败，回退到完整文件模式"
+            cp ../orig/ramdisk.cpio ./ramdisk.cpio
+            cp ../orig/dtb ./dtb
+            ../magiskboot repack ../stock-boot.img "../$IMG"
+          fi
+          cd ..
+          ls -l "$IMG"
+          echo "成品大小 = $(stat -c%s "$IMG") bytes"
+
+      - name: '7. 全新空目录回环体检 (硬断言)'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd work
+          IMGSZ=$(stat -c%s "$IMG")
+          echo "镜像总大小 = $IMGSZ (上限 ${MAX_SIZE})"
+          [ "$IMGSZ" -le "$MAX_SIZE" ] || { echo "::error::镜像超过 128 MiB"; exit 1; }
+
+          echo "===== 成品 0x1000 处 (须 1f 8b 08) ====="
+          od -A x -t x1z -j 4096 -N 16 "$IMG"
+          GZ=$(od -A n -t x1 -j 4096 -N 3 "$IMG" | tr -d ' \n')
+          echo "gzip magic = $GZ"
+          [ "$GZ" = "1f8b08" ] || { echo "::error::0x1000 处不是 gzip 头"; exit 1; }
+
+          echo "===== 单层解压后偏移 0x38 (须 41 52 4d 64) ====="
+          ARM=$(dd if="$IMG" bs=1 skip=4096 2>/dev/null | gunzip -c 2>/dev/null | dd bs=1 skip=56 count=4 2>/dev/null | od -A n -t x1 | tr -d ' \n' || true)
+          echo "offset 0x38 = $ARM"
+          [ "$ARM" = "41524d64" ] || { echo "::error::单层解压后不是 ARM\\x64 —— 疑似双层 gzip！"; exit 1; }
+          echo "OK 确证为单层 gzip"
+
+          # 全新空目录回环 unpack
+          rm -rf verify && mkdir -p verify && cd verify
+          cp "../$IMG" ./new.img
+          ../magiskboot unpack new.img 2>&1 | tee ../new.info
+          echo "===== 成品 unpack 信息 ====="
+          cat ../new.info
+
+          getinfo() { grep -m1 "^$1 " ../new.info | sed 's/.*\[\(.*\)\].*/\1/' || true; }
+          getorig() { grep -m1 "^$1 " ../orig.info | sed 's/.*\[\(.*\)\].*/\1/' || true; }
+
+          need() {  # key expected
+            v=$(getinfo "$1")
+            echo "$1 = [$v] (期望 [$2])"
+            [ "$v" = "$2" ] || { echo "::error::$1 不匹配"; exit 1; }
+          }
+          need HEADER_VER 2
+          need OS_VERSION 17.0.0
+          need OS_PATCH_LEVEL 2026-11
+          need PAGESIZE 4096
+          need DTB_SZ 1786304
+          need KERNEL_FMT gzip
+          need RAMDISK_FMT lz4_legacy
+
+          echo "===== CMDLINE 一致性 ====="
+          CN=$(getinfo CMDLINE); CO=$(getorig CMDLINE)
+          echo "原版 CMDLINE = [$CO]"
+          echo "成品 CMDLINE = [$CN]"
+          [ "$CN" = "$CO" ] || { echo "::error::CMDLINE 不一致"; exit 1; }
+          echo "OK CMDLINE 与原版 100% 一致"
+
+          echo "===== NAME / CHECKSUM ====="
+          echo "原版 NAME = [$(getorig NAME)] / 成品 NAME = [$(getinfo NAME)]"
+
+          echo "===== dtb / ramdisk.cpio SHA256 比对 ====="
+          sha256sum dtb ramdisk.cpio | tee ../new.hashes
+          ODtb=$(grep ' dtb$' ../orig.hashes | cut -d' ' -f1 || true)
+          NDb=$(grep ' dtb$' ../new.hashes | cut -d' ' -f1 || true)
+          ORd=$(grep ' ramdisk.cpio$' ../orig.hashes | cut -d' ' -f1 || true)
+          NRd=$(grep ' ramdisk.cpio$' ../new.hashes | cut -d' ' -f1 || true)
+          echo "dtb     原版=$ODtb"
+          echo "dtb     成品=$NDb"
+          [ "$ODtb" = "$NDb" ] || { echo "::error::dtb SHA256 不一致"; exit 1; }
+          echo "OK dtb SHA256 与原版一致"
+          echo "ramdisk 原版=$ORd"
+          echo "ramdisk 成品=$NRd"
+          [ "$ORd" = "$NRd" ] || { echo "::error::ramdisk.cpio SHA256 不一致"; exit 1; }
+          echo "OK ramdisk.cpio SHA256 与原版一致"
+
+          echo "===== 成品内核版本串终审 ====="
+          V=$(strings -a kernel | grep -m1 'Linux version 4.14.357' || true)
+          echo "实际: $V"
+          case "$V" in
+            "Linux version ${EXPECT_VER} "*) echo "OK 版本串逐字节命中";;
+            *) echo "::error::版本串不匹配"; exit 1;;
+          esac
+          case "$V" in
+            *-Dev+*) echo "::error::仍含 -Dev+"; exit 1;;
+            *dirty*) echo "::error::仍含 dirty"; exit 1;;
+            *r530567*) echo "::error::泄露 r530567"; exit 1;;
+            *) echo "OK 无 + / 无 dirty / 无 r530567";;
+          esac
+
+          echo "===== 成品纯净度复扫 ====="
+          for K in 'KernelSU-Next' 'IKCFG_ST' 'mark no sucompat'; do
+            C=$(strings -a kernel | grep -c "$K" || true)
+            echo "$K = $C (期望 0)"
+            [ "$C" = "0" ] || { echo "::error::$K 泄露"; exit 1; }
+          done
+          echo "OK 纯净度复扫 0 泄露"
+          echo "########## 回环体检全绿 ##########"
+
+      - name: '8. 发布到独立 Release a17-sukisu-v1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd work
+          sha256sum "$IMG" > "$IMG.sha256"
+          cat "$IMG.sha256"
+          ls -l "$IMG" "$IMG.sha256"
+
+      - name: '9. 上传 Release 资产'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: a17-sukisu-v1
+          name: a17-sukisu-v1
+          body: |
+            cepheus (小米9) PixelOS Android 17 内核
+            - 内核: 4.14.357-openela-Dev-g36f369fdb773
+            - Root: SukiSU-Nova (builtin) 唯一
+            - SUSFS: v2.3.0 (原树)
+            - 底包: a17-stock-boot-base (sha256 88829077...90763)
+            - 已通过防双层 gzip 回环体检
+          files: |
+            work/boot_a17_sukisu_v1.img
+            work/boot_a17_sukisu_v1.img.sha256
+          fail_on_unmatched_files: true
+
+      - name: '10. 运行摘要'
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## cepheus A17 打包"
+            echo ""
+            echo "- 内核 run_id: \`${{ inputs.kernel_run_id }}\`"
+            echo "- 成品: \`boot_a17_sukisu_v1.img\`"
+            echo "- 结果: \`${{ job.status }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
