@@ -122,9 +122,17 @@ jobs:
           set -euo pipefail
           cd work
           echo "===== 产物树 ====="
-          find ../artifacts -type f | head -20
-          IMAGE=$(find ../artifacts -name Image -type f | head -1)
+          find ../artifacts -type f | head -20 || true
+          # 必须转成绝对路径：后面会 cd build，相对路径会失效
+          ART="$(cd ../artifacts && pwd)"
+          echo "ART = $ART"
+          IMAGE=$(find "$ART" -name Image -type f | head -1 || true)
           [ -n "$IMAGE" ] || { echo "::error::找不到未压缩 Image"; exit 1; }
+          case "$IMAGE" in
+            /*) echo "OK Image 绝对路径已锁定";;
+            *) echo "::error::Image 不是绝对路径，后续 cd 会导致失效"; exit 1;;
+          esac
+          [ -f "$IMAGE" ] || { echo "::error::Image 文件不存在"; exit 1; }
           echo "Image = $IMAGE ($(stat -c%s "$IMAGE") bytes)"
           echo "--- Image @0x38 (须为 ARM\\x64) ---"
           od -A x -t x1 -j 56 -N 4 "$IMAGE"
@@ -132,7 +140,10 @@ jobs:
           [ "$MAGIC" = "41524d64" ] || { echo "::error::Image 头部魔术不是 ARM\\x64"; exit 1; }
           echo "OK Image 是未压缩 ARM64 裸镜像"
           echo "--- 版本串 ---"
-          strings -a "$IMAGE" | grep -m1 'Linux version 4.14.357'
+          VV=$(strings -a "$IMAGE" | grep -m1 'Linux version 4.14.357' || true)
+          echo "$VV"
+          [ -n "$VV" ] || { echo "::error::Image 中找不到 Linux version 串"; exit 1; }
+          echo "OK 版本串已确认"
 
           mkdir -p build && cd build
           # 关键防双层 gzip：放入【未压缩】Image 作为 kernel。
