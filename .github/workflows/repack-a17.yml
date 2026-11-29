@@ -146,27 +146,40 @@ jobs:
           echo "OK 版本串已确认"
 
           mkdir -p build && cd build
-          # 关键防双层 gzip：放入【未压缩】Image 作为 kernel。
-          # magiskboot 会按原 boot 的 KERNEL_FMT=gzip 压缩一次，得到单层 gzip。
+          # 防双层 gzip：放入【未压缩】Image 作为 kernel，
+          # magiskboot 会按原 boot 的 KERNEL_FMT=gzip 压缩一次 → 单层 gzip。
           cp "$IMAGE" kernel
           echo "--- build/kernel @0x38 ---"
           od -A x -t x1 -j 56 -N 4 kernel
           KNM=$(od -A n -t x1 -j 56 -N 4 kernel | tr -d ' \n')
           [ "$KNM" = "41524d64" ] || { echo "::error::kernel 不是裸 Image"; exit 1; }
-          # 不放 ramdisk.cpio / dtb，让 magiskboot 原样保留原版数据
+
+          # 关键修正 (run 46206199537 实证)：
+          # magiskboot repack 对缺失的 ramdisk.cpio / dtb 不是"保留原版"，
+          # 而是直接写入 RAMDISK_SZ=0 / DTB_SZ=0 → 产出无 ramdisk、无 dtb
+          # 的不可开机镜像。必须显式提供这两份原版文件。
+          cp ../orig/ramdisk.cpio ./ramdisk.cpio
+          cp ../orig/dtb ./dtb
+          echo "--- build 目录内容 (kernel + ramdisk.cpio + dtb) ---"
           ls -l
-          echo "=== repack (仅替换 kernel) ==="
-          if ../magiskboot repack ../stock-boot.img "../$IMG"; then
-            echo "OK repack 完成(纯内核替换模式)"
-          else
-            echo "::warning::纯内核模式失败，回退到完整文件模式"
-            cp ../orig/ramdisk.cpio ./ramdisk.cpio
-            cp ../orig/dtb ./dtb
-            ../magiskboot repack ../stock-boot.img "../$IMG"
-          fi
+          echo "--- ramdisk.cpio / dtb 来源校验 ---"
+          sha256sum ramdisk.cpio dtb
+          [ "$(sha256sum ramdisk.cpio | cut -d' ' -f1)" = "664e5c6861c9ee33141fff15a11d0f494a3e6d40d0f0425831823a10c1230e9b" ] \
+            || { echo "::error::ramdisk.cpio 不是原版"; exit 1; }
+          [ "$(sha256sum dtb | cut -d' ' -f1)" = "9f11a3471caf373267d483df575328f12593c61ff7c08f373727769377735f50" ] \
+            || { echo "::error::dtb 不是原版"; exit 1; }
+          echo "OK kernel(新) + ramdisk.cpio(原版) + dtb(原版) 就位"
+
+          echo "=== repack (替换 kernel，保留原版 ramdisk/dtb) ==="
+          ../magiskboot repack ../stock-boot.img "../$IMG"
+          echo "OK repack 完成"
           cd ..
           ls -l "$IMG"
           echo "成品大小 = $(stat -c%s "$IMG") bytes"
+          echo "结构完整性统一由 step 7 的全新空目录回环 unpack 权威拦截"
+          echo "  DTB_SZ 恒为 1786304 (dtb 不压缩，严格相等)"
+          echo "  RAMDISK_SZ 仅要求 > 1000000 (lz4_legacy 重压体积允许少量差异)，"
+          echo "  真正的无损证明由 step 7 的 ramdisk.cpio SHA256 相等承担"
 
       - name: '7. 全新空目录回环体检 (硬断言)'
         shell: bash
@@ -211,6 +224,18 @@ jobs:
           need DTB_SZ 1786304
           need KERNEL_FMT gzip
           need RAMDISK_FMT lz4_legacy
+
+          # RAMDISK_SZ 不设严格相等：lz4_legacy 重新压缩后体积可与原包
+          # 1556633 有少量差异。这里只拦"ramdisk 整个丢失(=0)"，
+          # 真正的无损证明是下面 ramdisk.cpio 的 SHA256 相等。
+          RSZ=$(getinfo RAMDISK_SZ)
+          echo "RAMDISK_SZ = [$RSZ] (原包 1556633，要求非零且 > 1000000)"
+          case "$RSZ" in
+            ''|*[!0-9]*) echo "::error::RAMDISK_SZ 非法或缺失: [$RSZ]"; exit 1;;
+          esac
+          [ "$RSZ" -gt 1000000 ] || { echo "::error::RAMDISK_SZ=[$RSZ] 过小，ramdisk 疑似丢失"; exit 1; }
+          echo "OK RAMDISK_SZ 非零且体积合理"
+          echo "  (原包 1556633 → 成品 $RSZ，差 $((RSZ - 1556633)) 字节，属 lz4_legacy 重压正常范围)"
 
           echo "===== CMDLINE 一致性 ====="
           CN=$(getinfo CMDLINE); CO=$(getorig CMDLINE)
