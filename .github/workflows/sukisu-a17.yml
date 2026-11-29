@@ -160,6 +160,11 @@ jobs:
           git apply --check -v ../patches-a17/007-a17-read-hook-rename.patch || { echo "::error::007 校验失败"; exit 1; }
           git apply ../patches-a17/007-a17-read-hook-rename.patch
           grep -n ksu_vfs_read_hook fs/read_write.c
+          echo "=== 内核侧: vfs_statx_fd -> ksu_handle_vfs_fstat 钩子 (010) ==="
+          git apply --check -v ../patches-a17/010-a17-vfs-fstat-hook.patch || { echo "::error::010 校验失败"; exit 1; }
+          git apply ../patches-a17/010-a17-vfs-fstat-hook.patch
+          echo "--- 010 结果抽查 ---"
+          grep -n 'ksu_handle_vfs_fstat' fs/stat.c
           echo "=== SukiSU 侧补丁 ==="
           for p in "$GITHUB_WORKSPACE"/patches-a17/002-*.patch "$GITHUB_WORKSPACE"/patches-a17/003-*.patch "$GITHUB_WORKSPACE"/patches-a17/005-*.patch "$GITHUB_WORKSPACE"/patches-a17/006-*.patch "$GITHUB_WORKSPACE"/patches-a17/008-*.patch "$GITHUB_WORKSPACE"/patches-a17/009-*.patch; do
             [ -f "$p" ] || continue
@@ -183,6 +188,15 @@ jobs:
           N2=$(grep -c 'ksu_vfs_read_hook = false' "$SU/kernel/runtime/ksud.c" || true)
           echo "ksu_vfs_read_hook = false 命中 = $N2 (期望 >=2)"
           [ "$N2" -ge 2 ] || { echo "::error::E1 失败: 未关闭 read hook"; exit 1; }
+          echo "--- 010: vfs_statx_fd -> ksu_handle_vfs_fstat 热路径钩子 ---"
+          ST="$GITHUB_WORKSPACE/kernel/fs/stat.c"
+          C1=$(grep -c 'ksu_handle_vfs_fstat(fd, &stat->size)' "$ST" || true)
+          echo "ksu_handle_vfs_fstat 调用点 = $C1 (期望 >=1)"
+          [ "$C1" -ge 1 ] || { echo "::error::010 失败: 内核树中无 ksu_handle_vfs_fstat 调用"; exit 1; }
+          C2=$(grep -c 'unlikely(!error && ksu_vfs_read_hook)' "$ST" || true)
+          echo "ksu_vfs_read_hook 条件守卫 = $C2 (期望 >=1)"
+          [ "$C2" -ge 1 ] || { echo "::error::010 失败: 调用未被 ksu_vfs_read_hook 守卫"; exit 1; }
+          echo "OK 010 已生效: 调用点与守卫均就位"
           echo "=== 追加 SUSFS API shim (实现 -> fs/susfs.c, 声明 -> include/linux/susfs.h) ==="
           if [ -f "$GITHUB_WORKSPACE/patches-a17/susfs-shim.c" ]; then
             {

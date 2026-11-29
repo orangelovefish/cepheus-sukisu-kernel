@@ -1,0 +1,36 @@
+diff --git a/fs/stat.c b/fs/stat.c
+index 98816cc..659a004 100644
+--- a/fs/stat.c
++++ b/fs/stat.c
+@@ -149,6 +149,10 @@ EXPORT_SYMBOL(vfs_getattr);
+  *
+  * 0 will be returned on success, and a -ve error code if unsuccessful.
+  */
++#ifdef CONFIG_KSU
++extern bool ksu_vfs_read_hook __read_mostly;
++extern void ksu_handle_vfs_fstat(int fd, loff_t *kstat_size_ptr);
++#endif
+ int vfs_statx_fd(unsigned int fd, struct kstat *stat,
+ 		 u32 request_mask, unsigned int query_flags)
+ {
+@@ -163,6 +167,20 @@ int vfs_statx_fd(unsigned int fd, struct kstat *stat,
+ 		error = vfs_getattr(&f.file->f_path, stat,
+ 				    request_mask, query_flags);
+ 		fdput(f);
++#ifdef CONFIG_KSU
++		/*
++		 * KernelSU: report init.rc as ksu_rc_len bytes longer so that
++		 * userspace (Android init's ReadFileToString) keeps reading past
++		 * the real EOF; only then can read_proxy() append KERNEL_SU_RC.
++		 *
++		 * Guarded on the success path (error == 0, stat fully populated)
++		 * and on ksu_vfs_read_hook still being true. Patch 009 clears
++		 * that flag as soon as the init.rc fops proxy is installed, so
++		 * every later fstat() system-wide costs one predictable branch.
++		 */
++		if (unlikely(!error && ksu_vfs_read_hook))
++			ksu_handle_vfs_fstat(fd, &stat->size);
++#endif
+ 	}
+ 	return error;
+ }
